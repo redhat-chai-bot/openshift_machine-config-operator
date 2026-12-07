@@ -21,6 +21,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
 	coreinformersv1 "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
 	corelisterv1 "k8s.io/client-go/listers/core/v1"
@@ -60,13 +61,20 @@ const (
 	mcsTLSKeyRefresh = mcsCARefresh
 	iriTLSKeyExpiry  = mcsCAExpiry
 	workQueueKey     = "key"
+
+	// defaultMachineManagementCheckInterval is how often Run() re-checks for Machine API or Cluster
+	// API MachineSets when none existed at startup. MachineSets can be created after this controller
+	// starts, e.g. cluster-bootstrap creates the CAPI MachineSets only once the CAPI CRDs exist.
+	defaultMachineManagementCheckInterval = 5 * time.Minute
 )
 
 type CertRotationController struct {
-	kubeClient   kubernetes.Interface
-	configClient configclientset.Interface
-	mcfgClient   mcfgclientset.Interface
-	aroClient    aroclientset.Interface
+	kubeClient    kubernetes.Interface
+	configClient  configclientset.Interface
+	mcfgClient    mcfgclientset.Interface
+	aroClient     aroclientset.Interface
+	machineClient machineclientset.Interface
+	dynamicClient dynamic.Interface
 
 	mcoConfigMapInfomer coreinformersv1.ConfigMapInformer
 	maoSecretInformer   coreinformersv1.SecretInformer
@@ -81,6 +89,13 @@ type CertRotationController struct {
 
 	certRotators []factory.Controller
 
+	// mcsCertRotator rotates the MCS CA and TLS certificate. It is only added to certRotators
+	// once the cluster has Machine API or Cluster API MachineSets.
+	mcsCertRotator      factory.Controller
+	mcsCertRotatorAdded bool
+	// machineManagementCheckInterval is the polling interval used while waiting for MachineSets.
+	machineManagementCheckInterval time.Duration
+
 	recorder events.Recorder
 
 	cachesToSync []cache.InformerSynced
@@ -93,6 +108,7 @@ func New(
 	kubeClient kubernetes.Interface,
 	configClient configclientset.Interface,
 	machineClient machineclientset.Interface,
+	dynamicClient dynamic.Interface,
 	aroClient aroclientset.Interface,
 	maoSecretInformer coreinformersv1.SecretInformer,
 	mcoSecretInformer coreinformersv1.SecretInformer,
@@ -123,6 +139,8 @@ func New(
 		configClient:        configClient,
 		mcfgClient:          mcfgClient,
 		aroClient:           aroClient,
+		machineClient:       machineClient,
+		dynamicClient:       dynamicClient,
 		recorder:            recorder,
 		maoSecretInformer:   maoSecretInformer,
 		mcoConfigMapInfomer: mcoConfigMapInfomer,
@@ -137,6 +155,8 @@ func New(
 		infraInformer:       infraInformer,
 		infraLister:         infraInformer.Lister(),
 		featureGatesHandler: featureGatesHandler,
+
+		machineManagementCheckInterval: defaultMachineManagementCheckInterval,
 	}
 
 	// The cert controller will begin creating "machine-config-server-ca" configmap & secret in the MCO namespace.
@@ -198,15 +218,44 @@ func New(
 		NewCertRotationStatusReporter(),
 	)
 
-	// Skip rotating this cert if the cluster does not use MachineSets
-	if hasFunctionalMachineAPI(machineClient) || hasFunctionalClusterAPI() {
+	c.mcsCertRotator = machineConfigServerCertRotator
+
+	// Skip rotating this cert if the cluster does not use MachineSets. If none exist yet,
+	// Run() keeps checking and adds the rotator once they show up.
+	if c.hasFunctionalMachineManagement(context.TODO()) {
 		klog.Infof("Adding MCS CA/TLS cert rotator")
-		c.certRotators = append(c.certRotators, machineConfigServerCertRotator)
+		c.addMCSCertRotator()
 	} else {
-		klog.Infof("MCS CA/TLS cert rotator not added")
+		klog.Infof("MCS CA/TLS cert rotator not added: no Machine API or Cluster API MachineSets found")
 	}
 
 	return c, nil
+}
+
+// hasFunctionalMachineManagement returns true if machines in this cluster are provisioned by
+// Machine API or Cluster API MachineSets, whose user-data secrets this controller keeps up to date.
+func (c *CertRotationController) hasFunctionalMachineManagement(ctx context.Context) bool {
+	return hasFunctionalMachineAPI(ctx, c.machineClient) || hasFunctionalClusterAPI(ctx, c.dynamicClient)
+}
+
+// waitForMachineManagement polls until the cluster has Machine API or Cluster API MachineSets.
+// It returns false if ctx is cancelled first.
+func (c *CertRotationController) waitForMachineManagement(ctx context.Context) bool {
+	klog.Infof("Checking for Machine API or Cluster API MachineSets every %s", c.machineManagementCheckInterval)
+	err := wait.PollUntilContextCancel(ctx, c.machineManagementCheckInterval, true, func(ctx context.Context) (bool, error) {
+		return c.hasFunctionalMachineManagement(ctx), nil
+	})
+	if err != nil {
+		klog.Infof("Stopped waiting for MachineSets: %v", err)
+		return false
+	}
+	return true
+}
+
+// addMCSCertRotator registers the MCS CA/TLS cert rotator so that Run() starts it.
+func (c *CertRotationController) addMCSCertRotator() {
+	c.certRotators = append(c.certRotators, c.mcsCertRotator)
+	c.mcsCertRotatorAdded = true
 }
 
 func (c *CertRotationController) WaitForReady(stopCh <-chan struct{}) {
@@ -226,10 +275,15 @@ func (c *CertRotationController) Run(ctx context.Context, workers int) {
 	defer klog.Infof("Shutting down %s", componentName)
 	c.WaitForReady(ctx.Done())
 
-	if len(c.certRotators) == 0 {
-		// If there are no cert rotators, we can shutdown
-		klog.Infof("No cert rotators needed, shutting down")
-		return
+	// MachineSets may be created after this controller starts (e.g. during installation), so
+	// wait for them instead of shutting down.
+	if !c.mcsCertRotatorAdded {
+		klog.Infof("MCS CA/TLS cert rotator not needed yet")
+		if !c.waitForMachineManagement(ctx) {
+			return
+		}
+		klog.Infof("MachineSets found, adding MCS CA/TLS cert rotator")
+		c.addMCSCertRotator()
 	}
 
 	if err := c.PreFlightChecks(); err != nil {
@@ -491,9 +545,12 @@ func (c *CertRotationController) reconcileSecret(secret corev1.Secret) error {
 		return nil
 	}
 
-	// If an update is required, apply the new ignition content and update the secret
-	secret.Data[ctrlcommon.UserDataKey] = updatedIgnition
-	_, err = c.kubeClient.CoreV1().Secrets(ctrlcommon.MachineAPINamespace).Update(context.TODO(), &secret, metav1.UpdateOptions{})
+	// If an update is required, apply the new ignition content and update the secret.
+	// The secret usually comes from an informer cache and shares its Data map with the
+	// cached object, which must not be mutated, so work on a deep copy.
+	updatedSecret := secret.DeepCopy()
+	updatedSecret.Data[ctrlcommon.UserDataKey] = updatedIgnition
+	_, err = c.kubeClient.CoreV1().Secrets(ctrlcommon.MachineAPINamespace).Update(context.TODO(), updatedSecret, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("could not update secret %s: %w", secret.Name, err)
 	}
