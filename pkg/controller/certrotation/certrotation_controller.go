@@ -46,6 +46,7 @@ import (
 	configlisterv1 "github.com/openshift/client-go/config/listers/config/v1"
 
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
+	"github.com/openshift/machine-config-operator/pkg/controller/common/machinemanagement"
 )
 
 const (
@@ -238,7 +239,7 @@ func New(
 // hasFunctionalMachineManagement returns true if machines in this cluster are provisioned by
 // Machine API or Cluster API MachineSets, whose user-data secrets this controller keeps up to date.
 func (c *CertRotationController) hasFunctionalMachineManagement(ctx context.Context) bool {
-	return hasFunctionalMachineAPI(ctx, c.machineClient) || hasFunctionalClusterAPI(ctx, c.dynamicClient)
+	return machinemanagement.HasFunctionalMachineAPI(ctx, c.machineClient) || machinemanagement.HasFunctionalClusterAPI(ctx, c.dynamicClient)
 }
 
 // waitForMachineManagement polls until the cluster has Machine API or Cluster API MachineSets.

@@ -39,6 +39,7 @@ import (
 	fakemcfgclientset "github.com/openshift/client-go/machineconfiguration/clientset/versioned/fake"
 
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
+	"github.com/openshift/machine-config-operator/pkg/controller/common/machinemanagement"
 )
 
 var (
@@ -510,7 +511,7 @@ func (f *fixture) waitForCAPIListCall(t *testing.T) {
 
 func (f *fixture) createCAPIMachineSet(t *testing.T, name string) {
 	t.Helper()
-	_, err := f.dynamicClient.Resource(capiMachineSetGVR).Namespace(ctrlcommon.ClusterAPINamespace).Create(context.TODO(), getCAPIMachineSet(name), metav1.CreateOptions{})
+	_, err := f.dynamicClient.Resource(machinemanagement.ClusterAPIMachineSetGVR).Namespace(ctrlcommon.ClusterAPINamespace).Create(context.TODO(), getCAPIMachineSet(name), metav1.CreateOptions{})
 	require.NoError(t, err)
 }
 

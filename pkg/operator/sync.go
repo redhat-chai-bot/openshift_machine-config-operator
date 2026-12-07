@@ -9,8 +9,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +57,7 @@ import (
 	"github.com/openshift/machine-config-operator/pkg/controller/build"
 	buildconstants "github.com/openshift/machine-config-operator/pkg/controller/build/constants"
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
+	"github.com/openshift/machine-config-operator/pkg/controller/common/machinemanagement"
 	templatectrl "github.com/openshift/machine-config-operator/pkg/controller/template"
 	daemonconsts "github.com/openshift/machine-config-operator/pkg/daemon/constants"
 	"github.com/openshift/machine-config-operator/pkg/helpers"
@@ -1034,12 +1037,21 @@ func (optr *Operator) syncMachineConfigPools(config *renderConfig, _ *configv1.C
 		klog.V(2).Info("Successfully synced pre-built image MachineConfigs")
 	}
 
+	return optr.syncManagedUserDataSecrets(config)
+}
+
+// syncManagedUserDataSecrets applies the <pool>-user-data-managed secret of every pool, in the Machine
+// API namespace and, when the cluster uses Cluster API MachineSets, in the Cluster API namespace. These
+// secrets are rendered from the pointer config, which embeds the current MCS CA bundle, so they are
+// owned by the operator rather than updated by the cert rotation controller.
+func (optr *Operator) syncManagedUserDataSecrets(config *renderConfig) error {
 	userDataTemplatePath := "manifests/userdata_secret.yaml"
 	pools, err := optr.mcpLister.List(labels.Everything())
 	if err != nil {
 		return err
 	}
 	// base64.StdEncoding.EncodeToString
+	mapiSecrets := make([]*corev1.Secret, 0, len(pools))
 	for _, pool := range pools {
 
 		pointerConfigAsset := newAssetRenderer("pointer-config")
@@ -1079,9 +1091,43 @@ func (optr *Operator) syncMachineConfigPools(config *renderConfig, _ *configv1.C
 		if err != nil {
 			return err
 		}
+		mapiSecrets = append(mapiSecrets, p)
 	}
 
-	return nil
+	// Cluster API MachineSets can be created at any time, e.g. during installation once the Cluster
+	// API CRDs exist, so check on every sync rather than once at startup.
+	if !machinemanagement.HasFunctionalClusterAPI(context.TODO(), optr.dynamicClient) {
+		return nil
+	}
+	// Apply every Cluster API copy even if some fail, so that one failure does not hold back the others
+	var errs []error
+	for _, mapiSecret := range mapiSecrets {
+		capiSecret := capiManagedUserDataSecret(mapiSecret)
+		if _, _, err := resourceapply.ApplySecret(context.TODO(), optr.kubeClient.CoreV1(), optr.libgoRecorder, capiSecret); err != nil {
+			errs = append(errs, fmt.Errorf("failed to apply secret %s/%s: %w", capiSecret.Namespace, capiSecret.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// capiManagedUserDataSecret returns the Cluster API copy of a Machine API managed user-data secret,
+// for Cluster API MachineSets to reference as their bootstrap data secret. Cluster API bootstrap data
+// secrets hold the ignition config under "value" and declare its format; "disableTemplating" only
+// applies to the Machine API.
+func capiManagedUserDataSecret(mapiSecret *corev1.Secret) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            mapiSecret.Name,
+			Namespace:       ctrlcommon.ClusterAPINamespace,
+			Labels:          maps.Clone(mapiSecret.Labels),
+			OwnerReferences: slices.Clone(mapiSecret.OwnerReferences),
+		},
+		Type: mapiSecret.Type,
+		Data: map[string][]byte{
+			ctrlcommon.CAPIUserDataKey:       mapiSecret.Data[ctrlcommon.UserDataKey],
+			ctrlcommon.CAPIUserDataFormatKey: []byte(ctrlcommon.CAPIUserDataFormatIgnition),
+		},
+	}
 }
 
 // we need to mimic this

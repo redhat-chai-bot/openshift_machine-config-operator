@@ -52,8 +52,8 @@ import (
 	apihelpers "github.com/openshift/machine-config-operator/pkg/apihelpers"
 	"github.com/openshift/machine-config-operator/pkg/controller/bootimage/marketplace"
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
+	"github.com/openshift/machine-config-operator/pkg/controller/common/machinemanagement"
 	"github.com/openshift/machine-config-operator/pkg/osimagestream"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
 // Controller defines the machine-set-boot-image controller.
@@ -145,8 +145,8 @@ func (mrs MachineResourceStats) getDegradedStatusMessage(name string) string {
 
 // GVRs for CAPI core resources and per-platform infrastructure templates
 var (
-	capiMachineSetGVR        = clusterv1.GroupVersion.WithResource("machinesets")
-	capiMachineDeploymentGVR = clusterv1.GroupVersion.WithResource("machinedeployments")
+	capiMachineSetGVR        = machinemanagement.ClusterAPIMachineSetGVR
+	capiMachineDeploymentGVR = machinemanagement.ClusterAPIMachineDeploymentGVR
 )
 
 // Infrastructure template GVRs are defined in capi_platform_helpers.go alongside their provider imports.

@@ -154,6 +154,7 @@ type Operator struct {
 	nodeListerSynced                 cache.InformerSynced
 	dnsListerSynced                  cache.InformerSynced
 	maoSecretInformerSynced          cache.InformerSynced
+	capiSecretInformerSynced         cache.InformerSynced
 	imgListerSynced                  cache.InformerSynced
 	clusterVersionListerSynced       cache.InformerSynced
 	mcoSAListerSynced                cache.InformerSynced
@@ -184,6 +185,9 @@ type Operator struct {
 	ctrlctx *ctrlcommon.ControllerContext
 
 	provisioningInformerFactory dynamicinformer.DynamicSharedInformerFactory
+
+	// dynamicClient is used to detect Cluster API MachineSets, for which no typed client is used
+	dynamicClient dynamic.Interface
 }
 
 // New returns a new machine config operator.
@@ -211,6 +215,7 @@ func New(
 	oseKubeAPIInformer coreinformersv1.ConfigMapInformer,
 	nodeInformer coreinformersv1.NodeInformer,
 	maoSecretInformer coreinformersv1.SecretInformer,
+	capiSecretInformer coreinformersv1.SecretInformer,
 	imgInformer configinformersv1.ImageInformer,
 	mcoSAInformer coreinformersv1.ServiceAccountInformer,
 	mcoSecretInformer coreinformersv1.SecretInformer,
@@ -288,6 +293,7 @@ func New(
 		nodeInformer.Informer(),
 		dnsInformer.Informer(),
 		maoSecretInformer.Informer(),
+		capiSecretInformer.Informer(),
 		imgInformer.Informer(),
 		clusterVersionInformer.Informer(),
 		mcoSAInformer.Informer(),
@@ -333,6 +339,7 @@ func New(
 	optr.imgListerSynced = imgInformer.Informer().HasSynced
 	optr.clusterVersionListerSynced = clusterVersionInformer.Informer().HasSynced
 	optr.maoSecretInformerSynced = maoSecretInformer.Informer().HasSynced
+	optr.capiSecretInformerSynced = capiSecretInformer.Informer().HasSynced
 	optr.serviceAccountInformerSynced = serviceAccountInfomer.Informer().HasSynced
 	optr.clusterRoleInformerSynced = clusterRoleInformer.Informer().HasSynced
 	optr.clusterRoleBindingInformerSynced = clusterRoleBindingInformer.Informer().HasSynced
@@ -391,6 +398,7 @@ func New(
 	if err != nil {
 		klog.Fatalf("error creating dynamic client for Provisioning informer: %v", err)
 	}
+	optr.dynamicClient = dynamicClient
 	provisioningGVR := schema.GroupVersionResource{
 		Group:    "metal3.io",
 		Version:  "v1alpha1",
@@ -447,6 +455,7 @@ func (optr *Operator) Run(ctx context.Context, workers int) {
 		optr.serviceAccountInformerSynced,
 		optr.clusterRoleInformerSynced,
 		optr.maoSecretInformerSynced,
+		optr.capiSecretInformerSynced,
 		optr.clusterRoleBindingInformerSynced,
 		optr.networkListerSynced,
 		optr.proxyListerSynced,

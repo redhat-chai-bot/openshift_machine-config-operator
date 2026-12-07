@@ -1,32 +1,16 @@
 package certrotationcontroller
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/vincent-petithory/dataurl"
 
-	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
-	machineclientset "github.com/openshift/client-go/machine/clientset/versioned"
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
 
 	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/klog/v2"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-)
-
-// Cluster API resources whose presence means the cluster provisions machines from
-// user-data secrets that this controller keeps up to date.
-var (
-	capiMachineSetGVR        = clusterv1.GroupVersion.WithResource("machinesets")
-	capiMachineDeploymentGVR = clusterv1.GroupVersion.WithResource("machinedeployments")
 )
 
 // userDataKeyForSecret returns the data key that holds the ignition stub of a user-data secret,
@@ -122,45 +106,4 @@ func setIgnitionCA(userData, caData []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to marshal updated ignition back to json: %w", err)
 	}
 	return updatedIgnition, nil
-}
-
-func hasFunctionalMachineAPI(ctx context.Context, machineClient machineclientset.Interface) bool {
-	// Only existence matters, so avoid fetching the whole list
-	machinesets, err := machineClient.MachineV1beta1().MachineSets(ctrlcommon.MachineAPINamespace).List(ctx, metav1.ListOptions{Limit: 1})
-	// If we can't list machinesets, we consider the Machine API non-functional
-	if err != nil {
-		logMachineResourceListError(machinev1beta1.Resource("machinesets"), ctrlcommon.MachineAPINamespace, err)
-		return false
-	}
-	// If there are any machinesets, we consider the Machine API functional
-	return len(machinesets.Items) != 0
-}
-
-// hasFunctionalClusterAPI returns true if there is at least one Cluster API MachineSet or
-// MachineDeployment in the Cluster API namespace. Any error, including the Cluster API CRDs
-// not being installed, means Cluster API is not considered functional.
-func hasFunctionalClusterAPI(ctx context.Context, dynamicClient dynamic.Interface) bool {
-	for _, gvr := range []schema.GroupVersionResource{capiMachineSetGVR, capiMachineDeploymentGVR} {
-		// Only existence matters, so avoid fetching the whole list
-		list, err := dynamicClient.Resource(gvr).Namespace(ctrlcommon.ClusterAPINamespace).List(ctx, metav1.ListOptions{Limit: 1})
-		if err != nil {
-			logMachineResourceListError(gvr.GroupResource(), ctrlcommon.ClusterAPINamespace, err)
-			continue
-		}
-		if len(list.Items) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// logMachineResourceListError logs a failure to list machine management resources. These lists
-// are retried periodically, so expected failures are only logged at a debug level: the CRDs are
-// missing on clusters that do not have that API, and the context is cancelled on shutdown.
-func logMachineResourceListError(resource schema.GroupResource, namespace string, err error) {
-	if k8serrors.IsNotFound(err) || errors.Is(err, context.Canceled) {
-		klog.V(4).Infof("Unable to list %s in namespace %s: %v", resource, namespace, err)
-		return
-	}
-	klog.Warningf("Error listing %s in namespace %s: %v", resource, namespace, err)
 }
