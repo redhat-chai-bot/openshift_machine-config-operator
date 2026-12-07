@@ -3,13 +3,16 @@ package certrotationcontroller
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/vincent-petithory/dataurl"
 
 	configv1 "github.com/openshift/api/config/v1"
 	"github.com/openshift/api/features"
@@ -26,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	kubeinformers "k8s.io/client-go/informers"
 
@@ -52,6 +56,7 @@ type fixture struct {
 	aroClient     *fakearoclientset.Clientset
 
 	maoSecretLister    []*corev1.Secret
+	capiSecretLister   []*corev1.Secret
 	mcoSecretLister    []*corev1.Secret
 	mcoConfigMapLister []*corev1.ConfigMap
 	infraLister        []*configv1.Infrastructure
@@ -113,6 +118,10 @@ func (f *fixture) newController() *CertRotationController {
 		f.k8sI.Core().V1().Secrets().Informer().GetIndexer().Add(secret)
 	}
 
+	for _, secret := range f.capiSecretLister {
+		f.k8sI.Core().V1().Secrets().Informer().GetIndexer().Add(secret)
+	}
+
 	for _, secret := range f.mcoSecretLister {
 		f.k8sI.Core().V1().Secrets().Informer().GetIndexer().Add(secret)
 	}
@@ -127,7 +136,7 @@ func (f *fixture) newController() *CertRotationController {
 	}
 
 	fgHandler := ctrlcommon.NewFeatureGatesHardcodedHandler(nil, nil)
-	c, err := New(f.kubeClient, f.configClient, f.machineClient, f.dynamicClient, f.aroClient, f.k8sI.Core().V1().Secrets(), f.k8sI.Core().V1().Secrets(), f.k8sI.Core().V1().ConfigMaps(), f.infraInformer.Config().V1().Infrastructures(), nil, fgHandler, f.mcfgClient)
+	c, err := New(f.kubeClient, f.configClient, f.machineClient, f.dynamicClient, f.aroClient, f.k8sI.Core().V1().Secrets(), f.k8sI.Core().V1().Secrets(), f.k8sI.Core().V1().Secrets(), f.k8sI.Core().V1().ConfigMaps(), f.infraInformer.Config().V1().Infrastructures(), nil, fgHandler, f.mcfgClient)
 	require.NoError(f.t, err)
 
 	c.StartInformers()
@@ -161,14 +170,62 @@ func (f *fixture) runController() {
 }
 
 func (f *fixture) verifyUserDataSecretUpdateCount(expectedCount int) {
-	count := 0
+	f.verifySecretUpdateCount(ctrlcommon.MachineAPINamespace, expectedCount)
+}
+
+func (f *fixture) verifySecretUpdateCount(namespace string, expectedCount int) {
+	f.t.Helper()
 	for _, action := range f.kubeClient.Actions() {
 		f.t.Log(action.GetVerb(), action.GetResource(), action.GetNamespace(), action.GetSubresource())
-		if action.GetVerb() == "update" && action.GetResource().Resource == "secrets" && action.GetNamespace() == ctrlcommon.MachineAPINamespace {
+	}
+	require.Equal(f.t, expectedCount, f.secretUpdateCount(namespace), "unexpected number of secret updates in namespace %s", namespace)
+}
+
+// secretUpdateCount returns the number of secret updates attempted in the given namespace.
+func (f *fixture) secretUpdateCount(namespace string) int {
+	count := 0
+	for _, action := range f.kubeClient.Actions() {
+		if action.GetVerb() == "update" && action.GetResource().Resource == "secrets" && action.GetNamespace() == namespace {
 			count++
 		}
 	}
-	require.Equal(f.t, expectedCount, count)
+	return count
+}
+
+// verifyUserDataSecretCA checks that the ignition stub of a user-data secret trusts the current MCS
+// CA bundle.
+func (f *fixture) verifyUserDataSecretCA(t *testing.T, namespace, name, userDataKey string) {
+	t.Helper()
+	caBundle, err := f.kubeClient.CoreV1().ConfigMaps(ctrlcommon.MCONamespace).Get(context.TODO(), ctrlcommon.MachineConfigServerCAName, metav1.GetOptions{})
+	require.NoError(t, err)
+	caData, err := ctrlcommon.GetCAsFromConfigMap(caBundle, "ca-bundle.crt")
+	require.NoError(t, err)
+
+	secret, err := f.kubeClient.CoreV1().Secrets(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []string{dataurl.EncodeBytes(caData)}, getIgnitionCASources(t, secret.Data[userDataKey]),
+		"user-data secret %s/%s should trust the current MCS CA bundle", namespace, name)
+}
+
+func getIgnitionCASources(t *testing.T, userData []byte) []string {
+	t.Helper()
+	var ign struct {
+		Ignition struct {
+			Security struct {
+				TLS struct {
+					CertificateAuthorities []struct {
+						Source string `json:"source"`
+					} `json:"certificateAuthorities"`
+				} `json:"tls"`
+			} `json:"security"`
+		} `json:"ignition"`
+	}
+	require.NoError(t, json.Unmarshal(userData, &ign))
+	sources := []string{}
+	for _, ca := range ign.Ignition.Security.TLS.CertificateAuthorities {
+		sources = append(sources, ca.Source)
+	}
+	return sources
 }
 
 func (f *fixture) verifyAROIPInTLSCertificate(t *testing.T, expectedIP string) {
@@ -279,9 +336,12 @@ func TestMCSCARotation(t *testing.T) {
 		machineObjects            []runtime.Object
 		capiObjects               []runtime.Object
 		maoSecrets                []runtime.Object
+		capiSecrets               []runtime.Object
 		aroObjects                []runtime.Object
 		expectedSecretUpdateCount int
-		expectedAROIP             string
+		// expectedCAPISecretUpdateCount is the number of updates to Cluster API user-data secrets
+		expectedCAPISecretUpdateCount int
+		expectedAROIP                 string
 	}{
 		{
 			name:                      "Creation and no rotation expected",
@@ -312,25 +372,56 @@ func TestMCSCARotation(t *testing.T) {
 			expectedSecretUpdateCount: 0,
 		},
 		{
-			name:                      "cluster-api MachineSets only, creation and no rotation expected",
-			maoSecrets:                []runtime.Object{getGoodMAOSecret("test-user-data")},
-			capiObjects:               []runtime.Object{getCAPIMachineSet("test-machine")},
-			forceRotation:             false,
-			expectedSecretUpdateCount: 1,
+			name:                          "cluster-api MachineSets only, creation and no rotation expected",
+			maoSecrets:                    []runtime.Object{getGoodMAOSecret("test-user-data")},
+			capiSecrets:                   []runtime.Object{getGoodCAPISecret("test-user-data"), getCAPIKubeconfigSecret()},
+			capiObjects:                   []runtime.Object{getCAPIMachineSet("test-machine")},
+			forceRotation:                 false,
+			expectedSecretUpdateCount:     1,
+			expectedCAPISecretUpdateCount: 1,
 		},
 		{
-			name:                      "cluster-api MachineSets only, creation and rotation expected",
-			maoSecrets:                []runtime.Object{getGoodMAOSecret("test-user-data")},
-			capiObjects:               []runtime.Object{getCAPIMachineSet("test-machine")},
-			forceRotation:             true,
-			expectedSecretUpdateCount: 2,
+			name:                          "cluster-api MachineSets only, creation and rotation expected",
+			maoSecrets:                    []runtime.Object{getGoodMAOSecret("test-user-data")},
+			capiSecrets:                   []runtime.Object{getGoodCAPISecret("test-user-data"), getCAPIKubeconfigSecret()},
+			capiObjects:                   []runtime.Object{getCAPIMachineSet("test-machine")},
+			forceRotation:                 true,
+			expectedSecretUpdateCount:     2,
+			expectedCAPISecretUpdateCount: 2,
 		},
 		{
-			name:                      "cluster-api MachineDeployments only, creation and rotation expected",
-			maoSecrets:                []runtime.Object{getGoodMAOSecret("test-user-data")},
-			capiObjects:               []runtime.Object{getCAPIMachineDeployment("test-machine")},
-			forceRotation:             true,
-			expectedSecretUpdateCount: 2,
+			name:                          "cluster-api MachineDeployments only, creation and rotation expected",
+			maoSecrets:                    []runtime.Object{getGoodMAOSecret("test-user-data")},
+			capiSecrets:                   []runtime.Object{getGoodCAPISecret("test-user-data")},
+			capiObjects:                   []runtime.Object{getCAPIMachineDeployment("test-machine")},
+			forceRotation:                 true,
+			expectedSecretUpdateCount:     2,
+			expectedCAPISecretUpdateCount: 2,
+		},
+		{
+			name:                          "cluster-api user-data secret only, creation and rotation expected",
+			capiSecrets:                   []runtime.Object{getGoodCAPISecret("test-user-data")},
+			capiObjects:                   []runtime.Object{getCAPIMachineSet("test-machine")},
+			forceRotation:                 true,
+			expectedSecretUpdateCount:     0,
+			expectedCAPISecretUpdateCount: 2,
+		},
+		{
+			name:                          "machine-api cluster with a cluster-api user-data secret, creation and rotation expected",
+			maoSecrets:                    []runtime.Object{getGoodMAOSecret("test-user-data")},
+			capiSecrets:                   []runtime.Object{getGoodCAPISecret("test-user-data")},
+			machineObjects:                []runtime.Object{getMachineSet("test-machine")},
+			forceRotation:                 true,
+			expectedSecretUpdateCount:     2,
+			expectedCAPISecretUpdateCount: 2,
+		},
+		{
+			name:                          "no machine-api or cluster-api objects, no user data update expected",
+			maoSecrets:                    []runtime.Object{getGoodMAOSecret("test-user-data")},
+			capiSecrets:                   []runtime.Object{getGoodCAPISecret("test-user-data")},
+			forceRotation:                 false,
+			expectedSecretUpdateCount:     0,
+			expectedCAPISecretUpdateCount: 0,
 		},
 		{
 			name:                      "ARO cluster with APIIntIP, creation and no rotation expected",
@@ -354,6 +445,10 @@ func TestMCSCARotation(t *testing.T) {
 			for _, obj := range test.maoSecrets {
 				f.maoSecretLister = append(f.maoSecretLister, obj.(*corev1.Secret))
 			}
+			f.objects = append(f.objects, test.capiSecrets...)
+			for _, obj := range test.capiSecrets {
+				f.capiSecretLister = append(f.capiSecretLister, obj.(*corev1.Secret))
+			}
 			f.controller = f.newController()
 
 			f.runController()
@@ -376,6 +471,18 @@ func TestMCSCARotation(t *testing.T) {
 			f.runController()
 
 			f.verifyUserDataSecretUpdateCount(test.expectedSecretUpdateCount)
+			f.verifySecretUpdateCount(ctrlcommon.ClusterAPINamespace, test.expectedCAPISecretUpdateCount)
+
+			// The user-data secrets that were updated should trust the current MCS CA bundle
+			if test.expectedSecretUpdateCount > 0 {
+				f.verifyUserDataSecretCA(t, ctrlcommon.MachineAPINamespace, "test-user-data", ctrlcommon.UserDataKey)
+			}
+			if test.expectedCAPISecretUpdateCount > 0 {
+				f.verifyUserDataSecretCA(t, ctrlcommon.ClusterAPINamespace, "test-user-data", ctrlcommon.CAPIUserDataKey)
+				capiSecret, err := f.kubeClient.CoreV1().Secrets(ctrlcommon.ClusterAPINamespace).Get(context.TODO(), "test-user-data", metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, ctrlcommon.CAPIUserDataFormatIgnition, string(capiSecret.Data[ctrlcommon.CAPIUserDataFormatKey]), "the format of the Cluster API user-data secret should be preserved")
+			}
 
 			// Special verification for ARO IP inclusion in TLS certificate
 			// TODO: add an e2e for this when ARO prow jobs are implemented
@@ -511,6 +618,248 @@ func TestRunWaitsForMachineSets(t *testing.T) {
 		require.False(t, f.controller.mcsCertRotatorAdded)
 		require.Empty(t, f.controller.certRotators)
 	})
+}
+
+// ignitionStub returns an ignition stub that trusts the given CA sources.
+func ignitionStub(t *testing.T, caSources ...string) []byte {
+	t.Helper()
+	cas := []interface{}{}
+	for _, source := range caSources {
+		cas = append(cas, map[string]interface{}{"source": source})
+	}
+	stub, err := json.Marshal(map[string]interface{}{
+		"ignition": map[string]interface{}{
+			"config":   map[string]interface{}{"merge": []interface{}{map[string]interface{}{"source": "https://test-cluster-api:22623/config/worker"}}},
+			"security": map[string]interface{}{"tls": map[string]interface{}{"certificateAuthorities": cas}},
+			"version":  "3.2.0",
+		},
+	})
+	require.NoError(t, err)
+	return stub
+}
+
+func TestReconcileSecret(t *testing.T) {
+	caBundle := []byte("-----BEGIN CERTIFICATE-----\nNEW CA DATA\n-----END CERTIFICATE-----\n")
+	newCASource := dataurl.EncodeBytes(caBundle)
+	oldCASource := dataurl.EncodeBytes([]byte("-----BEGIN CERTIFICATE-----\nOLD CA DATA\n-----END CERTIFICATE-----\n"))
+
+	mapiSecret := func(userData []byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "worker-user-data", Namespace: ctrlcommon.MachineAPINamespace},
+			Data:       map[string][]byte{"disableTemplating": []byte("true"), ctrlcommon.UserDataKey: userData},
+		}
+	}
+	capiSecret := func(userData []byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "worker-user-data", Namespace: ctrlcommon.ClusterAPINamespace},
+			Data: map[string][]byte{
+				ctrlcommon.CAPIUserDataKey:       userData,
+				ctrlcommon.CAPIUserDataFormatKey: []byte(ctrlcommon.CAPIUserDataFormatIgnition),
+			},
+		}
+	}
+	otherNamespaceSecret := mapiSecret(ignitionStub(t, oldCASource))
+	otherNamespaceSecret.Namespace = ctrlcommon.MCONamespace
+
+	tests := []struct {
+		name   string
+		secret *corev1.Secret
+		// objects are other objects that exist in the cluster
+		objects []runtime.Object
+		// userDataKey is where the updated ignition stub is expected, if an update is expected
+		userDataKey string
+		expectErr   bool
+	}{
+		{
+			name:        "Machine API secret is updated in its namespace",
+			secret:      mapiSecret(ignitionStub(t, oldCASource)),
+			userDataKey: ctrlcommon.UserDataKey,
+		},
+		{
+			name:        "Cluster API secret is updated in its namespace",
+			secret:      capiSecret(ignitionStub(t, oldCASource)),
+			userDataKey: ctrlcommon.CAPIUserDataKey,
+		},
+		{
+			name:   "secret that already trusts the current CA is not updated",
+			secret: capiSecret(ignitionStub(t, newCASource)),
+		},
+		{
+			name:      "secret without a CA is not updated",
+			secret:    capiSecret(ignitionStub(t)),
+			expectErr: true,
+		},
+		{
+			name:      "secret with additional CAs is not updated",
+			secret:    mapiSecret(ignitionStub(t, oldCASource, oldCASource)),
+			expectErr: true,
+		},
+		{
+			name:      "secret in another namespace is not updated",
+			secret:    otherNamespaceSecret,
+			expectErr: true,
+		},
+		{
+			name:      "secret with invalid user data is not updated",
+			secret:    mapiSecret([]byte("not json")),
+			expectErr: true,
+		},
+		{
+			name:      "secret with non-object user data is not updated",
+			secret:    capiSecret([]byte(`["not","an","object"]`)),
+			expectErr: true,
+		},
+		{
+			name:      "secret without a certificateAuthorities field is not updated",
+			secret:    mapiSecret([]byte(`{"ignition":{"version":"3.2.0"}}`)),
+			expectErr: true,
+		},
+		{
+			name:      "secret with null certificateAuthorities is not updated",
+			secret:    mapiSecret([]byte(`{"ignition":{"security":{"tls":{"certificateAuthorities":null}},"version":"3.2.0"}}`)),
+			expectErr: true,
+		},
+		{
+			name:      "secret with non-list certificateAuthorities is not updated",
+			secret:    capiSecret([]byte(`{"ignition":{"security":{"tls":{"certificateAuthorities":"ca"}},"version":"3.2.0"}}`)),
+			expectErr: true,
+		},
+		{
+			name:      "secret with a non-object certificateAuthorities entry is not updated",
+			secret:    capiSecret([]byte(`{"ignition":{"security":{"tls":{"certificateAuthorities":["ca"]}},"version":"3.2.0"}}`)),
+			expectErr: true,
+		},
+		{
+			// cluster-capi-operator would revert the copy to its source
+			name:    "Cluster API copy of a Machine API secret that does not trust the current CA is not updated",
+			secret:  capiSecret(ignitionStub(t, oldCASource)),
+			objects: []runtime.Object{mapiSecret(ignitionStub(t, oldCASource))},
+		},
+		{
+			name:    "Cluster API copy of a Machine API secret that is not a user-data secret is not updated",
+			secret:  capiSecret(ignitionStub(t, oldCASource)),
+			objects: []runtime.Object{mapiSecret([]byte("not json"))},
+		},
+		{
+			name:        "Cluster API copy of a Machine API secret that trusts the current CA is updated",
+			secret:      capiSecret(ignitionStub(t, oldCASource)),
+			objects:     []runtime.Object{mapiSecret(ignitionStub(t, newCASource))},
+			userDataKey: ctrlcommon.CAPIUserDataKey,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			objects := append([]runtime.Object{test.secret, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: ctrlcommon.MachineConfigServerCAName, Namespace: ctrlcommon.MCONamespace},
+				Data:       map[string]string{"ca-bundle.crt": string(caBundle)},
+			}}, test.objects...)
+			kubeClient := fake.NewSimpleClientset(objects...)
+			c := &CertRotationController{kubeClient: kubeClient}
+			original := test.secret.DeepCopy()
+
+			err := c.reconcileSecret(*test.secret)
+			if test.expectErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, original, test.secret, "the passed in secret must not be mutated")
+
+			var updates []k8stesting.UpdateAction
+			for _, action := range kubeClient.Actions() {
+				if update, ok := action.(k8stesting.UpdateAction); ok {
+					updates = append(updates, update)
+				}
+			}
+			if test.userDataKey == "" {
+				require.Empty(t, updates)
+				return
+			}
+			require.Len(t, updates, 1)
+			require.Equal(t, test.secret.Namespace, updates[0].GetNamespace())
+			updated := updates[0].GetObject().(*corev1.Secret)
+			require.Equal(t, []string{newCASource}, getIgnitionCASources(t, updated.Data[test.userDataKey]))
+			// Everything else in the secret is preserved
+			for key, value := range test.secret.Data {
+				if key != test.userDataKey {
+					require.Equal(t, value, updated.Data[key])
+				}
+			}
+		})
+	}
+}
+
+// Cluster API user-data secrets that cluster-capi-operator copies from a Machine API secret must not
+// be updated before their source, or the two controllers would keep overwriting each other.
+func TestCAPIUserDataSecretWaitsForMachineAPISource(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.machineObjects = append(f.machineObjects, getMachineSet("test-machine"))
+	f.objects = append(f.objects, getGoodMAOSecret("worker-user-data"), getGoodCAPISecret("worker-user-data"))
+	f.maoSecretLister = append(f.maoSecretLister, getGoodMAOSecret("worker-user-data"))
+	f.capiSecretLister = append(f.capiSecretLister, getGoodCAPISecret("worker-user-data"))
+	f.controller = f.newController()
+
+	// Fail Machine API secret updates
+	var failMachineAPIUpdates atomic.Bool
+	failMachineAPIUpdates.Store(true)
+	f.kubeClient.PrependReactor("update", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == ctrlcommon.MachineAPINamespace && failMachineAPIUpdates.Load() {
+			return true, nil, fmt.Errorf("injected update failure")
+		}
+		return false, nil, nil
+	})
+
+	f.runController()
+	require.Equal(t, 1, f.secretUpdateCount(ctrlcommon.MachineAPINamespace), "the Machine API secret update should have been attempted")
+	f.verifySecretUpdateCount(ctrlcommon.ClusterAPINamespace, 0)
+
+	// Once the Machine API secret can be updated, both secrets are updated in the same pass
+	failMachineAPIUpdates.Store(false)
+	f.controller.reconcileUserDataSecrets()
+	f.verifySecretUpdateCount(ctrlcommon.MachineAPINamespace, 2)
+	f.verifySecretUpdateCount(ctrlcommon.ClusterAPINamespace, 1)
+	f.verifyUserDataSecretCA(t, ctrlcommon.ClusterAPINamespace, "worker-user-data", ctrlcommon.CAPIUserDataKey)
+
+	// The copy matches its source, so cluster-capi-operator has nothing to revert
+	mapiSecret, err := f.kubeClient.CoreV1().Secrets(ctrlcommon.MachineAPINamespace).Get(context.TODO(), "worker-user-data", metav1.GetOptions{})
+	require.NoError(t, err)
+	capiSecret, err := f.kubeClient.CoreV1().Secrets(ctrlcommon.ClusterAPINamespace).Get(context.TODO(), "worker-user-data", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, string(mapiSecret.Data[ctrlcommon.UserDataKey]), string(capiSecret.Data[ctrlcommon.CAPIUserDataKey]))
+}
+
+func TestUserDataSecretEventHandlers(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.capiObjects = append(f.capiObjects, getCAPIMachineSet("test-machine"))
+	f.objects = append(f.objects, getGoodCAPISecret("test-user-data"))
+	f.controller = f.newController()
+
+	// Create the MCS CA bundle
+	require.NoError(t, f.sync())
+
+	waitForCAPISecretUpdates := func(expected int) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return f.secretUpdateCount(ctrlcommon.ClusterAPINamespace) == expected
+		}, wait.ForeverTestTimeout, 10*time.Millisecond, "expected %d Cluster API secret updates", expected)
+	}
+
+	// A Cluster API user-data secret that is added with an outdated CA gets updated
+	f.controller.addSecret(getGoodCAPISecret("test-user-data"))
+	waitForCAPISecretUpdates(1)
+	f.verifyUserDataSecretCA(t, ctrlcommon.ClusterAPINamespace, "test-user-data", ctrlcommon.CAPIUserDataKey)
+
+	// So does one that is changed back to an outdated CA
+	oldSecret := getGoodCAPISecret("test-user-data")
+	oldSecret.ResourceVersion = "1"
+	newSecret := getGoodCAPISecret("test-user-data")
+	newSecret.ResourceVersion = "2"
+	f.controller.updateSecret(oldSecret, newSecret)
+	waitForCAPISecretUpdates(2)
 }
 
 func TestIRICertificateRotation(t *testing.T) {
@@ -655,17 +1004,17 @@ func TestNewWithConfigurablePKI(t *testing.T) {
 			configInformerFactory := configinformers.NewSharedInformerFactory(configClient, noResyncPeriodFunc())
 
 			c, err := New(kubeClient, configClient, machineClient, newFakeDynamicClient(), aroClient,
-				k8sI.Core().V1().Secrets(), k8sI.Core().V1().Secrets(),
+				k8sI.Core().V1().Secrets(), k8sI.Core().V1().Secrets(), k8sI.Core().V1().Secrets(),
 				k8sI.Core().V1().ConfigMaps(), infraInformer.Config().V1().Infrastructures(),
 				configInformerFactory, fgHandler, mcfgClient)
 			require.NoError(t, err)
 
 			if tc.enablePKI {
-				// 5 caches: maoSecret, mcoSecret, mcoConfigMap, infra, pki
-				require.Len(t, c.cachesToSync, 5, "PKI informer HasSynced should be registered in cachesToSync")
+				// 6 caches: maoSecret, capiSecret, mcoSecret, mcoConfigMap, infra, pki
+				require.Len(t, c.cachesToSync, 6, "PKI informer HasSynced should be registered in cachesToSync")
 			} else {
-				// 4 caches: maoSecret, mcoSecret, mcoConfigMap, infra
-				require.Len(t, c.cachesToSync, 4, "PKI informer should not be registered when feature gate is disabled")
+				// 5 caches: maoSecret, capiSecret, mcoSecret, mcoConfigMap, infra
+				require.Len(t, c.cachesToSync, 5, "PKI informer should not be registered when feature gate is disabled")
 			}
 
 			err = c.StartInformers()
@@ -827,10 +1176,12 @@ func (f *fixture) syncListers(t *testing.T) {
 	require.NoError(t, err)
 	f.k8sI.Core().V1().Secrets().Informer().GetIndexer().Add(tlsSecret)
 
-	// Pick up the user-data secret updates made by the controller, as the informer would
-	userDataSecrets, err := f.kubeClient.CoreV1().Secrets(ctrlcommon.MachineAPINamespace).List(context.TODO(), metav1.ListOptions{})
-	require.NoError(t, err)
-	for i := range userDataSecrets.Items {
-		f.k8sI.Core().V1().Secrets().Informer().GetIndexer().Add(&userDataSecrets.Items[i])
+	// Pick up the user-data secret updates made by the controller, as the informers would
+	for _, namespace := range []string{ctrlcommon.MachineAPINamespace, ctrlcommon.ClusterAPINamespace} {
+		userDataSecrets, err := f.kubeClient.CoreV1().Secrets(namespace).List(context.TODO(), metav1.ListOptions{})
+		require.NoError(t, err)
+		for i := range userDataSecrets.Items {
+			f.k8sI.Core().V1().Secrets().Informer().GetIndexer().Add(&userDataSecrets.Items[i])
+		}
 	}
 }
